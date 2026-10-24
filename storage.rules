@@ -1,0 +1,23 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Originals: only the uploader can write, nobody can read. The processUpload
+    // function blurs faces and plates, publishes to /public and deletes these.
+    match /uploads/{uid}/{fileName} {
+      allow create: if request.auth != null
+        && request.auth.uid == uid
+        && request.auth.token.email_verified == true
+        && fileName.matches('[A-Za-z0-9]+\\.jpg')
+        && request.resource.size < 8 * 1024 * 1024
+        && request.resource.contentType == 'image/jpeg';
+      allow read, update, delete: if false;
+    }
+
+    // Blurred copies, written only by Cloud Functions.
+    match /public/{uid}/{fileName} {
+      allow read: if request.auth != null;
+      allow write: if false;
+    }
+  }
+}

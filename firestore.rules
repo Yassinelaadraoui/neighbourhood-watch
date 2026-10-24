@@ -1,0 +1,171 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function emailVerified() {
+      return signedIn() && request.auth.token.email_verified == true;
+    }
+
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Verified email and passed the neighbourhood location check.
+    function isMember() {
+      return emailVerified() && me().verifiedAt != null;
+    }
+
+    function isModerator() {
+      return emailVerified() && me().role == 'moderator';
+    }
+
+    function validText(value, max) {
+      return value is string && value.trim().size() > 0 && value.size() <= max;
+    }
+
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function validPhotoPath(path) {
+      return path == null || (path is string && path.matches('uploads/' + request.auth.uid + '/[A-Za-z0-9]+[.]jpg'));
+    }
+
+    // Fields every new report/post/comment must start with; the server owns them after that.
+    function freshModeration(data) {
+      return data.flagCount == 0 && data.hidden == false && data.moderation == 'ok';
+    }
+
+    // Home location is private: only the owner (and Cloud Functions) can read a profile.
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+
+      allow create: if signedIn() && request.auth.uid == uid
+        && validText(request.resource.data.displayName, 50)
+        && request.resource.data.role == 'member'
+        && request.resource.data.verifiedAt == null
+        && request.resource.data.pushTokens.size() == 0;
+
+      allow update: if signedIn() && request.auth.uid == uid
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'createdAt'])
+        && validText(request.resource.data.displayName, 50)
+        && request.resource.data.alertRadiusM is number
+        && request.resource.data.alertRadiusM > 0
+        && request.resource.data.alertRadiusM <= 5000
+        && request.resource.data.alertCategories is list
+        && request.resource.data.alertCategories.size() <= 5
+        && request.resource.data.pushTokens.size() <= 10
+        && (request.resource.data.verifiedAt == null || request.resource.data.verifiedAt == resource.data.verifiedAt
+            || (request.resource.data.verifiedAt == request.time && request.resource.data.homeGeohash.size() == 10));
+    }
+
+    match /reports/{reportId} {
+      allow read: if isMember()
+        && (resource.data.hidden == false || resource.data.authorId == request.auth.uid || isModerator());
+
+      allow create: if isMember()
+        && request.resource.data.keys().hasOnly([
+          'category', 'description', 'lat', 'lng', 'geohash', 'area', 'photoPath', 'photoUrl', 'status',
+          'source', 'authorId', 'authorName', 'createdAt', 'confirmations', 'flagCount', 'hidden', 'moderation'
+        ])
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.authorName == me().displayName
+        && request.resource.data.source == 'resident'
+        && request.resource.data.category in ['crime', 'asb', 'litter', 'pothole', 'other']
+        && validText(request.resource.data.description, 1000)
+        && request.resource.data.lat is number
+        && request.resource.data.lng is number
+        && request.resource.data.geohash is string && request.resource.data.geohash.size() == 10
+        && request.resource.data.status == 'open'
+        && request.resource.data.confirmations == 0
+        && request.resource.data.photoUrl == null
+        && validPhotoPath(request.resource.data.photoPath)
+        && request.resource.data.createdAt == request.time
+        && freshModeration(request.resource.data);
+
+      // Only the reporter (or a moderator) moves an issue between open / being fixed / resolved.
+      allow update: if isMember()
+        && resource.data.source == 'resident'
+        && (resource.data.authorId == request.auth.uid || isModerator())
+        && changedOnly(['status'])
+        && request.resource.data.status in ['open', 'in_progress', 'resolved'];
+
+      allow delete: if false;
+
+      // One confirmation per resident; the counter is maintained by a Cloud Function.
+      match /confirmations/{uid} {
+        allow read: if isMember() && request.auth.uid == uid;
+        allow create: if isMember()
+          && request.auth.uid == uid
+          && get(/databases/$(database)/documents/reports/$(reportId)).data.authorId != uid
+          && request.resource.data.keys().hasOnly(['createdAt'])
+          && request.resource.data.createdAt == request.time;
+      }
+    }
+
+    match /posts/{postId} {
+      allow read: if isMember()
+        && (resource.data.hidden == false || resource.data.authorId == request.auth.uid || isModerator());
+
+      allow create: if isMember()
+        && request.resource.data.keys().hasOnly([
+          'text', 'area', 'areaName', 'photoPath', 'photoUrl', 'authorId', 'authorName', 'createdAt',
+          'commentCount', 'flagCount', 'hidden', 'moderation'
+        ])
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.authorName == me().displayName
+        && request.resource.data.area == me().area
+        && validText(request.resource.data.text, 1000)
+        && request.resource.data.photoUrl == null
+        && validPhotoPath(request.resource.data.photoPath)
+        && request.resource.data.commentCount == 0
+        && request.resource.data.createdAt == request.time
+        && freshModeration(request.resource.data);
+
+      allow update, delete: if false;
+
+      match /comments/{commentId} {
+        allow read: if isMember()
+          && (resource.data.hidden == false || resource.data.authorId == request.auth.uid || isModerator());
+
+        allow create: if isMember()
+          && request.resource.data.keys().hasOnly([
+            'text', 'authorId', 'authorName', 'createdAt', 'flagCount', 'hidden', 'moderation'
+          ])
+          && request.resource.data.authorId == request.auth.uid
+          && request.resource.data.authorName == me().displayName
+          && validText(request.resource.data.text, 1000)
+          && request.resource.data.createdAt == request.time
+          && freshModeration(request.resource.data);
+
+        allow update, delete: if false;
+      }
+    }
+
+    // Moderation queue reads comments across all posts.
+    match /{path=**}/comments/{commentId} {
+      allow read: if isModerator();
+    }
+
+    // Flag ids are "<target path with / as _>_<uid>" so each resident flags an item once.
+    match /flags/{flagId} {
+      allow create: if isMember()
+        && request.resource.data.keys().hasOnly(['targetPath', 'reason', 'uid', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.targetPath.matches('(reports|posts)/[^/]+(/comments/[^/]+)?')
+        && flagId == request.resource.data.targetPath.replace('/', '_') + '_' + request.auth.uid
+        && request.resource.data.reason in ['names_person', 'harassment', 'false', 'spam', 'other']
+        && request.resource.data.createdAt == request.time;
+      allow read, update, delete: if false;
+    }
+
+    match /meta/{doc} {
+      allow read, write: if false;
+    }
+  }
+}
